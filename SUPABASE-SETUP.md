@@ -10,9 +10,9 @@ The backend now uses PostgreSQL through `pg`; SQLite is no longer the active dat
 
 ## Vercel deployment
 
-The local `.env` is not uploaded to Vercel. In the Vercel project that serves `sos-backend-lemon`, add `DATABASE_URL` under **Settings > Environment Variables** for Production (and Preview if you use it). Use the PostgreSQL connection string from the same Supabase project. If Vercel cannot reach the direct database host, use Supabase's **Session pooler** connection string instead; retain `sslmode=require`.
+The local `.env` is not uploaded to Vercel. In the Vercel project that serves `sos-erp-backend`, add `DATABASE_URL` under **Settings > Environment Variables** for Production (and Preview if you use it). Use the PostgreSQL connection string from the same Supabase project. If Vercel cannot reach the direct database host, use Supabase's **Session pooler** connection string instead; retain `sslmode=require`.
 
-Redeploy after changing environment variables. Verify `https://sos-backend-lemon.vercel.app/ready` returns HTTP 200 with `{"status":"ready","database":"connected"}` before testing sign-in. If it still returns 503, inspect the Vercel function logs for the database connection or schema error. Never put `DATABASE_URL` in either frontend's environment or commit it to source control.
+Redeploy after changing environment variables. Verify `https://sos-erp-backend.vercel.app/ready` returns HTTP 200 with `{"status":"ready","database":"connected"}` before testing sign-in. If it still returns 503, inspect the Vercel function logs for the database connection or schema error. Never put `DATABASE_URL` in either frontend's environment or commit it to source control.
 
 For staff camera attendance, configure `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` only in the backend environment. The backend creates or secures a private `teacher-attendance` Storage bucket and returns short lived signed image links after checking the teacher/admin role. Never add the service-role key to either mobile or web app configuration.
 
