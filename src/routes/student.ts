@@ -1,5 +1,6 @@
 import { Router, Response } from 'express';
 import { db } from '../db/database.js';
+import { withFileLinks } from '../storage.js';
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js';
 
 const router = Router();
@@ -57,8 +58,9 @@ router.get('/dashboard', async (req: AuthenticatedRequest, res: Response) => {
     .all(student.id);
   const results = resultRows.map((r: any) => ({ ...r, marks: JSON.parse(r.marks_json) }));
 
+  const [studentWithPhoto] = await withFileLinks([student], 'profile_photo_url');
   res.json({
-    student,
+    student: studentWithPhoto,
     kpis: {
       attendancePercentage: attendancePct,
       totalSubjects: 6,
@@ -81,7 +83,8 @@ router.get('/profile', async (req: AuthenticatedRequest, res: Response) => {
     res.status(404).json({ error: 'Student profile not found.' });
     return;
   }
-  res.json({ student });
+  const [studentWithPhoto] = await withFileLinks([student], 'profile_photo_url');
+  res.json({ student: studentWithPhoto });
 });
 
 // GET /api/student/attendance (own attendance only)

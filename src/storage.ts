@@ -16,9 +16,9 @@ for (const directory of [uploadsDir, docsDir, photosDir, studentsDir]) {
   fs.mkdirSync(directory, { recursive: true });
 }
 
-// Teacher photos live in a private Supabase bucket, because files written on
-// Vercel are lost when the function instance ends.
-function photoStorage() {
+// Uploaded photos and documents live in a private Supabase bucket, because files
+// written on Vercel are lost when the function instance ends.
+function fileStorage() {
   const origin = process.env.SUPABASE_URL?.replace(/\/$/, '');
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
   if (!origin || !key) return undefined;
@@ -29,9 +29,9 @@ function photoStorage() {
   };
 }
 
-/** Uploads a photo and returns its object path, which is what the database stores. */
-export async function savePhoto(objectPath: string, body: Buffer, contentType: string): Promise<string> {
-  const storage = photoStorage();
+/** Uploads a file and returns its object path, which is what the database stores. */
+export async function saveFile(objectPath: string, body: Buffer, contentType: string): Promise<string> {
+  const storage = fileStorage();
   if (!storage) throw Object.assign(new Error('Supabase Storage is not configured on the backend.'), { status: 503 });
   const { base, bucket, headers } = storage;
   const upload = () => fetch(`${base}/object/${encodeURIComponent(bucket)}/${objectPath.split('/').map(encodeURIComponent).join('/')}`, {
@@ -39,7 +39,7 @@ export async function savePhoto(objectPath: string, body: Buffer, contentType: s
   });
   let stored = await upload();
   if (!stored.ok && (await fetch(`${base}/bucket/${encodeURIComponent(bucket)}`, { headers })).status !== 200) {
-    // First photo: create the private bucket, then try once more.
+    // First upload: create the private bucket, then try once more.
     await fetch(`${base}/bucket`, {
       method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: bucket, name: bucket, public: false })
@@ -47,18 +47,21 @@ export async function savePhoto(objectPath: string, body: Buffer, contentType: s
     stored = await upload();
   }
   if (!stored.ok) {
-    console.error('Photo upload to Supabase Storage failed:', stored.status, await stored.text());
-    throw Object.assign(new Error('The photo could not be stored. Please try again.'), { status: 502 });
+    console.error('Upload to Supabase Storage failed:', stored.status, await stored.text());
+    throw Object.assign(new Error('The file could not be stored. Please try again.'), { status: 502 });
   }
   return objectPath;
 }
 
-/** Replaces stored object paths with temporary links. Older /uploads and https values stay as they are. */
-export async function withPhotoLinks<T extends { image_url: string }>(photos: T[]): Promise<Array<Omit<T, 'image_url'> & { image_url: string | null }>> {
-  const isObjectPath = (value: string) => !value.startsWith('/') && !value.startsWith('http');
-  const paths = photos.map((photo) => photo.image_url).filter(isObjectPath);
+// Older records hold /uploads paths or full https links instead of object paths.
+const isObjectPath = (value: unknown): value is string =>
+  typeof value === 'string' && value !== '' && !value.startsWith('/') && !value.startsWith('http');
+
+/** Replaces the object paths in one column with temporary links. Other values stay as they are. */
+export async function withFileLinks<T extends Record<string, any>>(rows: T[], column: keyof T & string): Promise<T[]> {
+  const paths = rows.map((row) => row[column]).filter(isObjectPath);
   const links = new Map<string, string>();
-  const storage = photoStorage();
+  const storage = fileStorage();
   if (paths.length && storage) {
     try {
       const response = await fetch(`${storage.base}/object/sign/${encodeURIComponent(storage.bucket)}`, {
@@ -69,9 +72,24 @@ export async function withPhotoLinks<T extends { image_url: string }>(photos: T[
         if (item.signedURL) links.set(item.path, `${storage.base}${item.signedURL}`);
       }
     } catch (error) {
-      // The photo details are still useful without the pictures.
-      console.error('Photo links could not be created:', error);
+      // The records are still useful without their files.
+      console.error('File links could not be created:', error);
     }
   }
-  return photos.map((photo) => isObjectPath(photo.image_url) ? { ...photo, image_url: links.get(photo.image_url) ?? null } : photo);
+  return rows.map((row) => isObjectPath(row[column]) ? { ...row, [column]: links.get(row[column]) ?? null } : row);
+}
+
+/** Deletes the files of removed records. The records are already gone, so a failure is only logged. */
+export async function removeFiles(values: unknown[]): Promise<void> {
+  const prefixes = values.filter(isObjectPath);
+  const storage = fileStorage();
+  if (!prefixes.length || !storage) return;
+  try {
+    const response = await fetch(`${storage.base}/object/${encodeURIComponent(storage.bucket)}`, {
+      method: 'DELETE', headers: { ...storage.headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ prefixes })
+    });
+    if (!response.ok) throw new Error(`Supabase Storage returned ${response.status}`);
+  } catch (error) {
+    console.error('Stored files could not be deleted:', prefixes, error);
+  }
 }

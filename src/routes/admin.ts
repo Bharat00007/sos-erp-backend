@@ -3,22 +3,14 @@ import { randomBytes } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import multer from 'multer';
 import { db, logAudit } from '../db/database.js';
-import { docsDir, withPhotoLinks } from '../storage.js';
+import { removeFiles, saveFile, withFileLinks } from '../storage.js';
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js';
 
 const router = Router();
 router.use(requireAuth, requireRole('admin'));
 
-const docStorage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, docsDir),
-  filename: (_req, file, cb) => {
-    const safeName = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');
-    cb(null, `doc-${Date.now()}-${safeName}`);
-  }
-});
-
 const uploadDoc = multer({
-  storage: docStorage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024 }
 });
 const attendancePhotoLinkCache = new Map<string, { url: string; expiresAt: number }>();
@@ -113,7 +105,7 @@ router.get('/employees', async (req: AuthenticatedRequest, res: Response) => {
 
   const employeeRows = await db.prepare(sql).all(...params);
   const employees = await Promise.all(employeeRows.map(async (e: any) => {
-    const docs = await db.prepare('SELECT * FROM employee_documents WHERE employee_id = ? ORDER BY uploaded_at DESC').all(e.id);
+    const docs = await withFileLinks(await db.prepare('SELECT * FROM employee_documents WHERE employee_id = ? ORDER BY uploaded_at DESC').all(e.id), 'file_url');
     return {
       ...e,
       assignedSections: JSON.parse(e.assigned_sections || '[]'),
@@ -259,7 +251,7 @@ router.put('/employees/:id', async (req: AuthenticatedRequest, res: Response) =>
 
   await logAudit(req.user!.userId, 'admin', 'UPDATE_EMPLOYEE', 'employees', id, `Updated ${name || existing.name}`);
   const updated = await db.prepare('SELECT * FROM employees WHERE id = ?').get(id) as any;
-  const docs = await db.prepare('SELECT * FROM employee_documents WHERE employee_id = ?').all(id);
+  const docs = await withFileLinks(await db.prepare('SELECT * FROM employee_documents WHERE employee_id = ?').all(id), 'file_url');
   res.json({
     employee: {
       ...updated,
@@ -272,7 +264,9 @@ router.put('/employees/:id', async (req: AuthenticatedRequest, res: Response) =>
 
 router.delete('/employees/:id', async (req: AuthenticatedRequest, res: Response) => {
   const id = String(req.params.id);
+  const docs = await db.prepare('SELECT file_url FROM employee_documents WHERE employee_id = ?').all(id);
   await db.prepare('DELETE FROM employees WHERE id = ?').run(id);
+  await removeFiles(docs.map((doc) => doc.file_url));
   await logAudit(req.user!.userId, 'admin', 'DELETE_EMPLOYEE', 'employees', id, `Removed employee ${id}`);
   res.json({ success: true });
 });
@@ -288,8 +282,10 @@ router.post('/employees/:id/documents', uploadDoc.single('document'), async (req
 
   const docType = (req.body.docType as string) || 'ID Proof';
   const fileName = req.file?.originalname || req.body.fileName || 'Document.pdf';
-  const fileUrl = req.file ? `/uploads/docs/${req.file.filename}` : '/uploads/docs/sample.pdf';
   const docId = `doc-${Date.now()}`;
+  const fileUrl = req.file
+    ? await saveFile(`docs/${id}/${docId}-${fileName.replace(/[^a-zA-Z0-9._-]/g, '_')}`, req.file.buffer, req.file.mimetype)
+    : '/uploads/docs/sample.pdf';
   const uploadedAt = new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
 
   await db.prepare(`
@@ -298,12 +294,13 @@ router.post('/employees/:id/documents', uploadDoc.single('document'), async (req
   `).run(docId, id, docType, fileName, fileUrl, req.file?.mimetype || 'application/pdf', req.file?.size || 0, uploadedAt);
 
   await logAudit(req.user!.userId, 'admin', 'UPLOAD_EMPLOYEE_DOC', 'employee_documents', docId, `${docType}: ${fileName}`);
-  const doc = await db.prepare('SELECT * FROM employee_documents WHERE id = ?').get(docId);
+  const [doc] = await withFileLinks(await db.prepare('SELECT * FROM employee_documents WHERE id = ?').all(docId), 'file_url');
   res.status(201).json({ document: doc });
 });
 
 router.delete('/employees/:id/documents/:docId', async (req: AuthenticatedRequest, res: Response) => {
-  await db.prepare('DELETE FROM employee_documents WHERE id = ? AND employee_id = ?').run(String(req.params.docId), String(req.params.id));
+  const removed = await db.prepare('DELETE FROM employee_documents WHERE id = ? AND employee_id = ? RETURNING file_url').all(String(req.params.docId), String(req.params.id));
+  await removeFiles(removed.map((doc) => doc.file_url));
   res.json({ success: true });
 });
 
@@ -365,7 +362,8 @@ router.post('/students', async (req: AuthenticatedRequest, res: Response) => {
 });
 
 router.delete('/students/:id', async (req: AuthenticatedRequest, res: Response) => {
-  await db.prepare('DELETE FROM students WHERE id = ?').run(String(req.params.id));
+  const removed = await db.prepare('DELETE FROM students WHERE id = ? RETURNING profile_photo_url').all(String(req.params.id));
+  await removeFiles(removed.map((student) => student.profile_photo_url));
   res.json({ success: true });
 });
 
@@ -417,7 +415,7 @@ router.get('/results', async (_req: AuthenticatedRequest, res: Response) => {
 
 router.get('/photos', async (_req: AuthenticatedRequest, res: Response) => {
   const photos = await db.prepare('SELECT * FROM uploaded_photos ORDER BY created_at DESC').all();
-  res.json({ photos: await withPhotoLinks(photos) });
+  res.json({ photos: await withFileLinks(photos, 'image_url') });
 });
 
 // ==================== ATTENDANCE SYSTEM & PROCESSING ====================

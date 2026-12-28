@@ -2,19 +2,11 @@ import { Router, Response } from 'express';
 import multer from 'multer';
 import path from 'node:path';
 import { db, logAudit } from '../db/database.js';
-import { savePhoto, studentsDir, withPhotoLinks } from '../storage.js';
+import { saveFile, withFileLinks } from '../storage.js';
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js';
 
 const router = Router();
 router.use(requireAuth, requireRole('teacher'));
-
-const studentPhotoStorage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, studentsDir),
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname) || '.jpg';
-    cb(null, `stu-${Date.now()}-${Math.floor(Math.random() * 1000)}${ext}`);
-  }
-});
 
 const uploadPhoto = multer({
   storage: multer.memoryStorage(),
@@ -43,7 +35,7 @@ async function signedAttendancePhoto(path: string): Promise<string> {
 }
 
 const uploadStudentPhoto = multer({
-  storage: studentPhotoStorage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024 }
 });
 
@@ -352,7 +344,9 @@ router.post('/students', uploadStudentPhoto.single('profilePhoto'), async (req: 
 
   const id = `std-${Date.now()}`;
   const validGender = gender && ['Male', 'Female', 'Other'].includes(gender) ? gender : 'Male';
-  const profilePhotoUrl = req.file ? `/uploads/students/${req.file.filename}` : null;
+  const profilePhotoUrl = req.file
+    ? await saveFile(`students/${id}${path.extname(req.file.originalname) || '.jpg'}`, req.file.buffer, req.file.mimetype)
+    : null;
 
   await db.prepare(`
     INSERT INTO students (
@@ -382,7 +376,7 @@ router.post('/students', uploadStudentPhoto.single('profilePhoto'), async (req: 
     `Teacher ${emp.name} enrolled ${cleanName} (${cleanClass}-${cleanSection}, Roll ${cleanRoll}, ID ${finalAdmissionNo})`
   );
 
-  const created = await db.prepare('SELECT *, 0 AS face_enrolled FROM students WHERE id = ?').get(id);
+  const [created] = await withFileLinks(await db.prepare('SELECT *, 0 AS face_enrolled FROM students WHERE id = ?').all(id), 'profile_photo_url');
   res.status(201).json({ student: created });
 });
 
@@ -687,7 +681,7 @@ router.get('/photos', async (req: AuthenticatedRequest, res: Response) => {
   const photos = await db
     .prepare('SELECT * FROM uploaded_photos WHERE uploaded_by_user_id = ? ORDER BY created_at DESC')
     .all(req.user!.userId);
-  res.json({ photos: await withPhotoLinks(photos) });
+  res.json({ photos: await withFileLinks(photos, 'image_url') });
 });
 
 router.post('/photos', uploadPhoto.single('photo'), async (req: AuthenticatedRequest, res: Response) => {
@@ -724,7 +718,7 @@ router.post('/photos', uploadPhoto.single('photo'), async (req: AuthenticatedReq
   const cDate = capturedDate;
   const cTime = capturedTime;
   const ext = path.extname(req.file.originalname) || '.jpg';
-  const photoPath = await savePhoto(`photos/${req.user!.userId}/${id}-${Math.floor(Math.random() * 1000)}${ext}`, req.file.buffer, req.file.mimetype);
+  const photoPath = await saveFile(`photos/${req.user!.userId}/${id}-${Math.floor(Math.random() * 1000)}${ext}`, req.file.buffer, req.file.mimetype);
 
   await db.prepare(`
     INSERT INTO uploaded_photos (id, uploaded_by_user_id, uploaded_by_name, teacher_id, class_name, section, attendance_id, title, image_url, latitude, longitude, captured_date, captured_time, location_details)
@@ -747,7 +741,7 @@ router.post('/photos', uploadPhoto.single('photo'), async (req: AuthenticatedReq
   );
 
   await logAudit(req.user!.userId, 'teacher', 'UPLOAD_GEOTAG_PHOTO', 'uploaded_photos', id, `Lat:${lat}, Lng:${lng}`);
-  const [created] = await withPhotoLinks(await db.prepare('SELECT * FROM uploaded_photos WHERE id = ?').all(id));
+  const [created] = await withFileLinks(await db.prepare('SELECT * FROM uploaded_photos WHERE id = ?').all(id), 'image_url');
   res.status(201).json({ photo: created });
 });
 
