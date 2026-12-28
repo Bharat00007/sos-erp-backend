@@ -42,9 +42,12 @@ async function signedAttendancePhoto(path: string): Promise<string> {
   return url;
 }
 
+// School calendar day (IST), the same day the teacher routes save attendance under.
+const schoolToday = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+
 // GET /api/admin/dashboard
 router.get('/dashboard', async (_req: AuthenticatedRequest, res: Response) => {
-  const today = new Date().toISOString().split('T')[0];
+  const today = schoolToday();
 
   const employees = await db.prepare('SELECT * FROM employees').all() as any[];
   const students = await db.prepare('SELECT * FROM students').all() as any[];
@@ -56,18 +59,18 @@ router.get('/dashboard', async (_req: AuthenticatedRequest, res: Response) => {
 
   const totalStaff = employees.length;
   const staffAbsentToday = teacherAtt.filter(t => t.status === 'Absent').length;
-  const staffPresentToday = Math.max(0, totalStaff - staffAbsentToday);
+  const staffPresentToday = teacherAtt.length - staffAbsentToday;
 
   const totalStudents = students.length;
   const uniqueAbsentStudents = new Set(studentAtt.filter(s => s.status === 'Absent').map(s => s.student_id)).size;
-  const studentsPresentToday = Math.max(0, totalStudents - uniqueAbsentStudents);
+  const studentsPresentToday = new Set(studentAtt.map(s => s.student_id)).size - uniqueAbsentStudents;
 
   const classOverview = await Promise.all(classes.map(async (cls) => {
     const clsStudents = students.filter(s => s.class_name === cls.name);
     const clsSections = (await db.prepare('SELECT name FROM sections WHERE class_id = ?').all(cls.id)).map((s: any) => s.name);
     const clsAtt = studentAtt.filter(a => a.class_name === cls.name);
     const clsPresent = clsAtt.filter(a => a.status === 'Present').length;
-    const rate = clsAtt.length > 0 ? Number(((clsPresent / clsAtt.length) * 100).toFixed(1)) : 94.5;
+    const rate = clsAtt.length > 0 ? Number(((clsPresent / clsAtt.length) * 100).toFixed(1)) : null;
 
     return {
       ...cls,
@@ -401,14 +404,37 @@ router.post('/allocations', async (req: AuthenticatedRequest, res: Response) => 
   res.status(201).json({ allocation: alloc });
 });
 
+// ==================== TEACHER SUBMISSIONS (Read-only) ====================
+router.get('/assignments', async (_req: AuthenticatedRequest, res: Response) => {
+  const assignments = await db.prepare('SELECT * FROM assignments ORDER BY created_at DESC').all();
+  res.json({ assignments });
+});
+
+router.get('/results', async (_req: AuthenticatedRequest, res: Response) => {
+  const results = await db.prepare('SELECT * FROM results ORDER BY class_name, section, student_name').all();
+  res.json({ results });
+});
+
+router.get('/photos', async (_req: AuthenticatedRequest, res: Response) => {
+  const photos = await db.prepare('SELECT * FROM uploaded_photos ORDER BY created_at DESC').all();
+  res.json({ photos });
+});
+
 // ==================== ATTENDANCE SYSTEM & PROCESSING ====================
 router.get('/attendance/system', async (_req: AuthenticatedRequest, res: Response) => {
-  const today = new Date().toISOString().split('T')[0];
+  const today = schoolToday();
   const teacherLogs = await db.prepare('SELECT * FROM teacher_attendance WHERE date = ? ORDER BY check_in_time DESC').all(today);
   const allTeacherLogs = await db.prepare('SELECT * FROM teacher_attendance ORDER BY date DESC').all();
   const attendanceEvents = await db.prepare('SELECT e.*, p.name AS teacher_name FROM teacher_attendance_events e JOIN employees p ON p.id = e.employee_id ORDER BY e.captured_at DESC LIMIT 100').all() as any[];
-  const geotaggedTeacherAttendance = await Promise.all(attendanceEvents.map(async (event) => ({ ...event, photo_url: await signedAttendancePhoto(event.photo_url) })));
-  const studentLogs = await db.prepare('SELECT * FROM student_attendance ORDER BY date DESC, period_number ASC LIMIT 50').all();
+  const geotaggedTeacherAttendance = await Promise.all(attendanceEvents.map(async (event) => ({
+    ...event,
+    // One unavailable photo must not hide every attendance record.
+    photo_url: await signedAttendancePhoto(event.photo_url).catch((error) => {
+      console.error('Attendance photo link failed:', error);
+      return null;
+    })
+  })));
+  const studentLogs = await db.prepare('SELECT * FROM student_attendance ORDER BY date DESC, period_number ASC, class_name, section LIMIT 200').all();
   const settingsRows = await db.prepare('SELECT * FROM system_settings').all() as Array<{ key: string; value: string }>;
   const settings: Record<string, string> = {};
   for (const r of settingsRows) settings[r.key] = r.value;
