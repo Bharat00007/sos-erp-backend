@@ -34,6 +34,13 @@ async function signedAttendancePhoto(path: string): Promise<string> {
   return url;
 }
 
+/** The status of a Supabase Storage reply. Errors can carry the real code in the body. */
+async function storageStatus(response: globalThis.Response): Promise<number> {
+  if (response.ok) return response.status;
+  const body = await response.clone().json().catch(() => null) as { statusCode?: string } | null;
+  return Number(body?.statusCode) || response.status;
+}
+
 const uploadStudentPhoto = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024 }
@@ -787,9 +794,10 @@ router.post('/self-service/geotagged', uploadAttendancePhoto.single('photo'), as
   const storageHeaders = { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` };
   const base = `${supabaseUrl.replace(/\/$/, '')}/storage/v1`;
   const bucketCheck = await fetch(`${base}/bucket/${encodeURIComponent(bucket)}`, { headers: storageHeaders });
-  if (bucketCheck.status === 404) {
+  // Supabase reports a missing bucket as HTTP 400 with statusCode "404" in the body.
+  if (await storageStatus(bucketCheck) === 404) {
     const create = await fetch(`${base}/bucket`, { method: 'POST', headers: { ...storageHeaders, 'Content-Type': 'application/json' }, body: JSON.stringify({ id: bucket, name: bucket, public: false, file_size_limit: 12582912, allowed_mime_types: ['image/jpeg', 'image/png'] }) });
-    if (!create.ok && create.status !== 409) { res.status(502).json({ error: 'Could not prepare Supabase attendance photo storage.' }); return; }
+    if (!create.ok && await storageStatus(create) !== 409) { res.status(502).json({ error: 'Could not prepare Supabase attendance photo storage.' }); return; }
   } else if (!bucketCheck.ok) { res.status(502).json({ error: 'Supabase Storage is unavailable.' }); return; }
   else {
     const bucketInfo = await bucketCheck.json() as { public?: boolean };
