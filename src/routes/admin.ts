@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import multer from 'multer';
 import { db, logAudit } from '../db/database.js';
-import { docsDir } from '../storage.js';
+import { docsDir, withPhotoLinks } from '../storage.js';
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js';
 
 const router = Router();
@@ -417,7 +417,7 @@ router.get('/results', async (_req: AuthenticatedRequest, res: Response) => {
 
 router.get('/photos', async (_req: AuthenticatedRequest, res: Response) => {
   const photos = await db.prepare('SELECT * FROM uploaded_photos ORDER BY created_at DESC').all();
-  res.json({ photos });
+  res.json({ photos: await withPhotoLinks(photos) });
 });
 
 // ==================== ATTENDANCE SYSTEM & PROCESSING ====================

@@ -2,19 +2,11 @@ import { Router, Response } from 'express';
 import multer from 'multer';
 import path from 'node:path';
 import { db, logAudit } from '../db/database.js';
-import { photosDir, studentsDir } from '../storage.js';
+import { savePhoto, studentsDir, withPhotoLinks } from '../storage.js';
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js';
 
 const router = Router();
 router.use(requireAuth, requireRole('teacher'));
-
-const photoStorage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, photosDir),
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname) || '.jpg';
-    cb(null, `geo-${Date.now()}-${Math.floor(Math.random() * 1000)}${ext}`);
-  }
-});
 
 const studentPhotoStorage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, studentsDir),
@@ -25,7 +17,7 @@ const studentPhotoStorage = multer.diskStorage({
 });
 
 const uploadPhoto = multer({
-  storage: photoStorage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024 }
 });
 const uploadAttendancePhoto = multer({ storage: multer.memoryStorage(), limits: { fileSize: 12 * 1024 * 1024 } });
@@ -695,7 +687,7 @@ router.get('/photos', async (req: AuthenticatedRequest, res: Response) => {
   const photos = await db
     .prepare('SELECT * FROM uploaded_photos WHERE uploaded_by_user_id = ? ORDER BY created_at DESC')
     .all(req.user!.userId);
-  res.json({ photos });
+  res.json({ photos: await withPhotoLinks(photos) });
 });
 
 router.post('/photos', uploadPhoto.single('photo'), async (req: AuthenticatedRequest, res: Response) => {
@@ -723,8 +715,6 @@ router.post('/photos', uploadPhoto.single('photo'), async (req: AuthenticatedReq
     return;
   }
 
-  const fileUrl = `/uploads/photos/${req.file.filename}`;
-
   const id = `pho-${Date.now()}`;
   const now = new Date();
   if (!capturedDate || !capturedTime) {
@@ -733,6 +723,8 @@ router.post('/photos', uploadPhoto.single('photo'), async (req: AuthenticatedReq
   }
   const cDate = capturedDate;
   const cTime = capturedTime;
+  const ext = path.extname(req.file.originalname) || '.jpg';
+  const photoPath = await savePhoto(`photos/${req.user!.userId}/${id}-${Math.floor(Math.random() * 1000)}${ext}`, req.file.buffer, req.file.mimetype);
 
   await db.prepare(`
     INSERT INTO uploaded_photos (id, uploaded_by_user_id, uploaded_by_name, teacher_id, class_name, section, attendance_id, title, image_url, latitude, longitude, captured_date, captured_time, location_details)
@@ -746,7 +738,7 @@ router.post('/photos', uploadPhoto.single('photo'), async (req: AuthenticatedReq
     req.body.section?.trim() || null,
     req.body.attendanceId?.trim() || null,
     title?.trim() || 'Campus Activity Photo',
-    fileUrl,
+    photoPath,
     lat,
     lng,
     cDate,
@@ -755,7 +747,7 @@ router.post('/photos', uploadPhoto.single('photo'), async (req: AuthenticatedReq
   );
 
   await logAudit(req.user!.userId, 'teacher', 'UPLOAD_GEOTAG_PHOTO', 'uploaded_photos', id, `Lat:${lat}, Lng:${lng}`);
-  const created = await db.prepare('SELECT * FROM uploaded_photos WHERE id = ?').get(id);
+  const [created] = await withPhotoLinks(await db.prepare('SELECT * FROM uploaded_photos WHERE id = ?').all(id));
   res.status(201).json({ photo: created });
 });
 
