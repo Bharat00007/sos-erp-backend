@@ -37,6 +37,29 @@ async function signedAttendancePhoto(path: string): Promise<string> {
 // School calendar day (IST), the same day the teacher routes save attendance under.
 const schoolToday = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
 
+const addDays = (date: string, days: number) =>
+  new Date(Date.parse(date) + days * 86400000).toISOString().slice(0, 10);
+
+/** The next school date, today included, that falls on a weekday such as 'Mon'. */
+function nextDateFor(day: string): string {
+  const today = schoolToday();
+  const wanted = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(day);
+  return addDays(today, (wanted - new Date(today).getUTCDay() + 7) % 7);
+}
+
+/** First and last date of a report range. Weeks start on Monday. */
+function reportDates(range?: string): [string, string] {
+  const today = schoolToday();
+  const monthStart = `${today.slice(0, 8)}01`;
+  if (range === 'today') return [today, today];
+  if (range === 'this_week') return [addDays(today, -((new Date(today).getUTCDay() + 6) % 7)), today];
+  if (range === 'last_month') {
+    const end = addDays(monthStart, -1);
+    return [`${end.slice(0, 8)}01`, end];
+  }
+  return [monthStart, today];
+}
+
 // GET /api/admin/dashboard
 router.get('/dashboard', async (_req: AuthenticatedRequest, res: Response) => {
   const today = schoolToday();
@@ -155,8 +178,14 @@ router.post('/employees', async (req: AuthenticatedRequest, res: Response) => {
 
   let userId: string | null = null;
   if (dept === 'Teaching') {
-    const existingUser = await db.prepare('SELECT id FROM users WHERE lower(email) = ?').get(empEmail.toLowerCase());
-    if (!existingUser) {
+    const existingUser = await db.prepare(`
+      SELECT id, role, EXISTS (SELECT 1 FROM employees WHERE user_id = users.id) AS in_use FROM users WHERE lower(email) = ?
+    `).get(empEmail.toLowerCase());
+    if (existingUser?.role === 'teacher' && !existingUser.in_use) {
+      // A removed teacher who is added again gets their old account back.
+      userId = existingUser.id;
+      await db.prepare('UPDATE users SET is_active = 1 WHERE id = ?').run(userId);
+    } else if (!existingUser) {
       userId = `usr-${Date.now()}`;
       const hash = bcrypt.hashSync(randomBytes(32).toString('hex'), 10);
       await db.prepare('INSERT INTO users (id, email, password_hash, role) VALUES (?, ?, ?, ?)').run(userId, empEmail, hash, 'teacher');
@@ -249,6 +278,15 @@ router.put('/employees/:id', async (req: AuthenticatedRequest, res: Response) =>
     id
   );
 
+  const newName = name?.trim();
+  if (newName && newName !== existing.name) {
+    // These tables keep their own copy of the name.
+    await db.prepare('UPDATE teacher_allocations SET teacher_name = ? WHERE teacher_id = ?').run(newName, id);
+    await db.prepare('UPDATE timetables SET teacher_name = ? WHERE teacher_id = ?').run(newName, id);
+    await db.prepare('UPDATE timetables SET substitute_teacher_name = ? WHERE substitute_teacher_id = ?').run(newName, id);
+    await db.prepare('UPDATE profiles SET full_name = ? WHERE user_id = ?').run(newName, existing.user_id);
+  }
+
   await logAudit(req.user!.userId, 'admin', 'UPDATE_EMPLOYEE', 'employees', id, `Updated ${name || existing.name}`);
   const updated = await db.prepare('SELECT * FROM employees WHERE id = ?').get(id) as any;
   const docs = await withFileLinks(await db.prepare('SELECT * FROM employee_documents WHERE employee_id = ?').all(id), 'file_url');
@@ -265,6 +303,8 @@ router.put('/employees/:id', async (req: AuthenticatedRequest, res: Response) =>
 router.delete('/employees/:id', async (req: AuthenticatedRequest, res: Response) => {
   const id = String(req.params.id);
   const docs = await db.prepare('SELECT file_url FROM employee_documents WHERE employee_id = ?').all(id);
+  // A removed teacher must no longer be able to sign in.
+  await db.prepare("UPDATE users SET is_active = 0 WHERE role = 'teacher' AND id = (SELECT user_id FROM employees WHERE id = ?)").run(id);
   await db.prepare('DELETE FROM employees WHERE id = ?').run(id);
   await removeFiles(docs.map((doc) => doc.file_url));
   await logAudit(req.user!.userId, 'admin', 'DELETE_EMPLOYEE', 'employees', id, `Removed employee ${id}`);
@@ -322,7 +362,7 @@ router.get('/students', async (req: AuthenticatedRequest, res: Response) => {
     const q = `%${search.trim().toLowerCase()}%`;
     params.push(q, q, q);
   }
-  sql += ' ORDER BY class_name, section, CAST(roll_no AS INTEGER) ASC, roll_no ASC';
+  sql += " ORDER BY class_name, section, CAST(NULLIF(regexp_replace(roll_no, '[^0-9]', '', 'g'), '') AS INTEGER) ASC NULLS LAST, roll_no ASC";
 
   const students = await db.prepare(sql).all(...params);
   res.json({ students });
@@ -511,15 +551,22 @@ router.post('/teachers/:id/mark-absent', async (req: AuthenticatedRequest, res: 
   const computedDay = dayOfWeek || dayNames[new Date(targetDate + 'T00:00:00').getDay()];
   const day = computedDay === 'Sun' ? 'Mon' : computedDay;
 
-  // Identify all timetable slots for that teacher on that day
-  await db.prepare(`
-    UPDATE timetables SET is_absent_slot = 1, substitution_date = ?
-    WHERE teacher_id = ? AND day_of_week = ?
-  `).run(targetDate, emp.id, day);
-
-  const affectedSlots = await db
-    .prepare('SELECT * FROM timetables WHERE teacher_id = ? AND day_of_week = ? ORDER BY period_number ASC')
-    .all(emp.id, day);
+  // Identify all timetable slots for that teacher on that day. A substitute chosen for
+  // another date does not carry over, and a past date leaves the timetable unchanged.
+  const slotDate = computedDay === 'Sun' ? addDays(targetDate, 1) : targetDate;
+  let affectedSlots: any[] = [];
+  if (slotDate >= schoolToday()) {
+    await db.prepare(`
+      UPDATE timetables SET is_absent_slot = 1, substitution_date = ?,
+        substitute_teacher_id = CASE WHEN substitution_date = ? THEN substitute_teacher_id END,
+        substitute_teacher_name = CASE WHEN substitution_date = ? THEN substitute_teacher_name END,
+        substitute_subject = CASE WHEN substitution_date = ? THEN substitute_subject END
+      WHERE teacher_id = ? AND day_of_week = ?
+    `).run(slotDate, slotDate, slotDate, slotDate, emp.id, day);
+    affectedSlots = await db
+      .prepare('SELECT * FROM timetables WHERE teacher_id = ? AND day_of_week = ? ORDER BY period_number ASC')
+      .all(emp.id, day);
+  }
 
   await logAudit(req.user!.userId, 'admin', 'MARK_TEACHER_ABSENT', 'employees', emp.id, `Marked ${emp.name} absent on ${targetDate} (${day}); ${affectedSlots.length} slots affected`);
 
@@ -709,7 +756,7 @@ router.post('/substitutions/assign', async (req: AuthenticatedRequest, res: Resp
       substitute_subject = ?,
       substitution_date = COALESCE(substitution_date, ?)
     WHERE id = ?
-  `).run(subTeacher.id, subTeacher.name, subSubject, new Date().toISOString().split('T')[0], slot.id);
+  `).run(subTeacher.id, subTeacher.name, subSubject, nextDateFor(slot.day_of_week), slot.id);
 
   await logAudit(
     req.user!.userId,
@@ -796,7 +843,8 @@ router.get('/reports/preview', async (req: AuthenticatedRequest, res: Response) 
   else if (empFilter === 'admin') empSql += " AND department = 'Admin'";
 
   const employees = await db.prepare(empSql).all() as any[];
-  const att = await db.prepare('SELECT * FROM teacher_attendance ORDER BY date DESC').all() as any[];
+  const [from, to] = reportDates(dateRange);
+  const att = await db.prepare('SELECT * FROM teacher_attendance WHERE date BETWEEN ? AND ? ORDER BY date DESC').all(from, to) as any[];
 
   const rows = employees.map((e) => {
     const log = att.find(a => a.employee_id === e.employee_id || a.employee_name === e.name);

@@ -39,6 +39,12 @@ const uploadStudentPhoto = multer({
   limits: { fileSize: 5 * 1024 * 1024 }
 });
 
+// One unavailable photo must not hide the whole screen.
+const attendancePhotoLink = (photoPath: string) => signedAttendancePhoto(photoPath).catch((error) => {
+  console.error('Attendance photo link failed:', error);
+  return null;
+});
+
 async function getEmployee(req: AuthenticatedRequest) {
   let emp = await db.prepare('SELECT * FROM employees WHERE user_id = ?').get(req.user!.userId) as any;
   if (!emp && req.user!.employeeId) {
@@ -159,7 +165,7 @@ router.get('/dashboard', async (req: AuthenticatedRequest, res: Response) => {
     .prepare("SELECT COUNT(*) as cnt FROM leave_applications WHERE employee_id = ? AND status = 'Pending'")
     .get(emp.id) as { cnt: number }).cnt;
   const attendanceEvents = await db.prepare('SELECT * FROM teacher_attendance_events WHERE employee_id = ? ORDER BY captured_at DESC LIMIT 10').all(emp.id) as any[];
-  const geotaggedAttendance = await Promise.all(attendanceEvents.map(async (event) => ({ ...event, photo_url: await signedAttendancePhoto(event.photo_url) })));
+  const geotaggedAttendance = await Promise.all(attendanceEvents.map(async (event) => ({ ...event, photo_url: await attendancePhotoLink(event.photo_url) })));
 
   res.json({
     teacher: {
@@ -522,7 +528,7 @@ router.get('/attendance/history', async (req: AuthenticatedRequest, res: Respons
     params.push(subject);
   }
 
-  sql += ' ORDER BY date DESC, period_number ASC, CAST(roll_no AS INTEGER) ASC';
+  sql += " ORDER BY date DESC, period_number ASC, CAST(NULLIF(regexp_replace(roll_no, '[^0-9]', '', 'g'), '') AS INTEGER) ASC NULLS LAST, roll_no ASC";
   const records = await db.prepare(sql).all(...params);
   res.json({ records });
 });
@@ -597,7 +603,7 @@ router.post('/assignments', async (req: AuthenticatedRequest, res: Response) => 
 
 // Results / Marks Entry
 router.get('/results', async (_req: AuthenticatedRequest, res: Response) => {
-  const resultRows = await db.prepare('SELECT * FROM results ORDER BY class_name, section, CAST(roll_no AS INTEGER) ASC').all();
+  const resultRows = await db.prepare("SELECT * FROM results ORDER BY class_name, section, CAST(NULLIF(regexp_replace(roll_no, '[^0-9]', '', 'g'), '') AS INTEGER) ASC NULLS LAST, roll_no ASC").all();
   const results = resultRows.map((r: any) => ({ ...r, marks: JSON.parse(r.marks_json) }));
   res.json({ results });
 });
@@ -757,7 +763,7 @@ router.get('/self-service/status', async (req: AuthenticatedRequest, res: Respon
     .prepare('SELECT * FROM teacher_attendance WHERE employee_id = ? AND date = ?')
     .get(emp.id, today);
   const events = await db.prepare('SELECT * FROM teacher_attendance_events WHERE employee_id = ? ORDER BY captured_at DESC LIMIT 60').all(emp.id) as any[];
-  const signedEvents = await Promise.all(events.map(async (event) => ({ ...event, photo_url: await signedAttendancePhoto(event.photo_url) })));
+  const signedEvents = await Promise.all(events.map(async (event) => ({ ...event, photo_url: await attendancePhotoLink(event.photo_url) })));
   res.json({ record: record || null, events: signedEvents });
 });
 

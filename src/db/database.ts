@@ -145,6 +145,20 @@ export async function initDatabase(): Promise<void> {
   }
 }
 
+let substitutionsCheckedOn = '';
+
+/** Absences and substitutes apply to one date. Once it has passed, the regular timetable returns. */
+export async function clearPastSubstitutions(): Promise<void> {
+  const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  if (substitutionsCheckedOn === today) return;
+  await db.prepare(`
+    UPDATE timetables SET is_absent_slot = 0, substitute_teacher_id = NULL, substitute_teacher_name = NULL,
+      substitute_subject = NULL, substitution_date = NULL
+    WHERE substitution_date < ?
+  `).run(today);
+  substitutionsCheckedOn = today;
+}
+
 interface BootstrapAccountConfig {
   role: 'admin' | 'teacher' | 'student';
   settingKey: string;

@@ -2,7 +2,7 @@ import 'dotenv/config';
 import 'express-async-errors';
 import express from 'express';
 import cors from 'cors';
-import { initDatabase, db } from './db/database.js';
+import { clearPastSubstitutions, initDatabase, db } from './db/database.js';
 import { uploadsDir } from './storage.js';
 import authRoutes from './routes/auth.js';
 import adminRoutes from './routes/admin.js';
@@ -89,7 +89,7 @@ app.get('/ready', async (_req, res) => {
 // routes run. Health remains available when the database is misconfigured.
 app.use('/api', (req, res, next) => {
   if (req.path === '/health') return next();
-  ensureDatabase().then(() => next()).catch((error) => {
+  ensureDatabase().then(() => clearPastSubstitutions()).then(() => next()).catch((error) => {
     console.error('Backend database initialization failed:', error);
     res.status(503).json({ error: 'Database unavailable. Check DATABASE_URL and the database schema in Vercel.' });
   });
